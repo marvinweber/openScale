@@ -504,6 +504,7 @@ class ScaleFactoryTest {
             "beurer.bf710",
             "beurer.bf915",
             "beurer.bf950",
+            "beurer.bf990",
             "bodyconnect.1body_connect",
             "bodyconnect.1x-line",
             "bodypod.body_pod_2",

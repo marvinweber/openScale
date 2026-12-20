@@ -624,6 +624,63 @@ class StandardWeightProfileHandlerTest {
         halfBody?.let { handler.handleNotification(chrHalfBody, it) }
     }
 
+    @Test
+    fun `attaches BF990 extended and segmental values to the published measurement`() {
+        val callbacks = CapturingCallbacks()
+        val handler = attachedHandler(StandardBeurerSanitasHandler(), "Beurer BF990", callbacks)
+        val chrBf990Extended = uuid16(0xFFF5)
+        val chrBf990Segmental = uuid16(0xFFF7)
+
+        // Synthetic weight (72.5 kg) + composition + BF990 private packets
+        handler.handleNotification(chrWeight, bareWeightPacket())
+        handler.handleNotification(
+            chrBodyComposition,
+            hex("98 03 C8 00 58 1B B2 01 40 2E 20 1F 88 13")
+        )
+        // Not published yet because 0xFFF5 and 0xFFF7 are still awaited
+        assertThat(callbacks.published).isEmpty()
+
+        handler.handleNotification(
+            chrBf990Extended,
+            hex("0E 44 00 41 00 1C 58 1B F8 2A 58 02 E0 2E 54 0B D0 20 44 02")
+        )
+        assertThat(callbacks.published).isEmpty()
+
+        handler.handleNotification(
+            chrBf990Segmental,
+            hex("D2 00 D7 00 B4 00 B9 00 C8 00 5E 01 63 01 C2 01 C7 01 90 01")
+        )
+
+        val published = callbacks.published.single()
+        assertThat(published[MeasurementType.WEIGHT]!!.value).isWithin(1e-3f).of(72.5f)
+        assertThat(published[MeasurementType.VISCERAL_FAT]!!).isWithin(1e-3f).of(6.5f)
+        assertThat(published[MeasurementType.HEART_RATE]!!.value).isEqualTo(68)
+        assertThat(published[MeasurementType.BONE]!!.value).isWithin(1e-3f).of(3.00f)
+        assertThat(published[MeasurementType.LBM]!!.value).isWithin(1e-3f).of(58.00f)
+        assertThat(published[MeasurementType.PROTEIN]!!.value).isWithin(1e-2f).of(20.0f)
+
+        val segmentals = published.values.keys
+            .filter { it.identity.startsWith("ble.segmental.") }
+            .associate { it.identity to (published.values[it] as Percent).value }
+
+        val expected = mapOf(
+            "ble.segmental.fat.left_leg" to 21.0f,
+            "ble.segmental.fat.right_leg" to 21.5f,
+            "ble.segmental.fat.left_arm" to 18.0f,
+            "ble.segmental.fat.right_arm" to 18.5f,
+            "ble.segmental.fat.torso" to 20.0f,
+            "ble.segmental.muscle.left_leg" to 35.0f,
+            "ble.segmental.muscle.right_leg" to 35.5f,
+            "ble.segmental.muscle.left_arm" to 45.0f,
+            "ble.segmental.muscle.right_arm" to 45.5f,
+            "ble.segmental.muscle.torso" to 40.0f,
+        )
+        assertThat(segmentals.keys).containsExactlyElementsIn(expected.keys)
+        expected.forEach { (identity, percent) ->
+            assertThat(segmentals.getValue(identity)).isWithin(1e-3f).of(percent)
+        }
+    }
+
     private fun assertWeights(measurements: List<ScaleMeasurement>, weights: List<Float>) {
         weights.zip(measurements.map { it[MeasurementType.WEIGHT]!!.value }).forEach { (expected, actual) ->
             assertThat(actual).isWithin(0.01f).of(expected)

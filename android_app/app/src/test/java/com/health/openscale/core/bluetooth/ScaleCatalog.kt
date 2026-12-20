@@ -254,6 +254,7 @@ object ScaleCatalog {
         device("Beurer BF500") claimedBy StandardBeurerSanitasHandler::class.java,
         device("Beurer BF600") claimedBy StandardBeurerSanitasHandler::class.java,
         device("Beurer BF950") claimedBy StandardBeurerSanitasHandler::class.java,
+        device("Beurer BF990") claimedBy StandardBeurerSanitasHandler::class.java,
         device("Shape200") claimedBy SoehnleHandler::class.java,
         device("Weight Scale") claimedBy SinocareHandler::class.java,
         device("IFIT") claimedBy SinocareHandler::class.java,

@@ -18,12 +18,15 @@
 package com.health.openscale.core.bluetooth.scales
 
 import com.health.openscale.R
+import com.health.openscale.core.data.Bpm
+import com.health.openscale.core.data.Kg
 import com.health.openscale.core.data.MeasurementType
 import com.health.openscale.core.data.Percent
 import com.health.openscale.core.data.MeasurementTypeIcon
 import com.health.openscale.core.bluetooth.data.ScaleMeasurement
 import com.health.openscale.core.bluetooth.data.ScaleUser
 import com.health.openscale.core.bluetooth.libs.BeurerBf1000Lib
+import com.health.openscale.core.bluetooth.libs.BeurerBf990Lib
 import com.health.openscale.core.data.ActivityLevel
 import com.health.openscale.core.data.GenderType
 import com.health.openscale.core.service.ScannedDeviceInfo
@@ -55,11 +58,16 @@ class StandardBeurerSanitasHandler : StandardWeightProfileHandler() {
     )
 
     private val isBf1000 get() = model == SUPPORT_BF1000
+    private val isBf990 get() = model == SUPPORT_BF990
     private val profile by lazy { pFor(model) }
 
-    // Segmental values buffered until the measurement they belong to is published.
+    // Segmental and extended values buffered until the measurement they belong to is published.
     private val pendingSegmentals = LinkedHashMap<MeasurementType.Key<Percent>, Percent>()
     private var pendingVisceralFat = 0f
+    private var pendingHeartRateBpm = 0
+    private var pendingBoneMassKg = 0f
+    private var pendingLbmKg = 0f
+    private var pendingProteinMassKg = 0f
 
     // BF1000 private measurement characteristics on the Beurer FFFF service:
     // 0006 reports measurement-complete status, 0009 carries visceral/segmental
@@ -71,6 +79,18 @@ class StandardBeurerSanitasHandler : StandardWeightProfileHandler() {
         bf1000MeasurementStatus,
         bf1000SegmentalFatMeasurement,
         bf1000SegmentalMuscleMeasurement
+    )
+
+    // BF990 private measurement characteristics on the Beurer FFFF service:
+    // FFF5 carries extended body composition, FFF7 carries segmental fat and muscle,
+    // and FFF8 carries status/impedance.
+    private val bf990ExtendedMeasurement = uuid16(0xFFF5)
+    private val bf990SegmentalMeasurement = uuid16(0xFFF7)
+    private val bf990StatusMeasurement = uuid16(0xFFF8)
+    private val bf990CustomMeasurementChars = listOf(
+        bf990ExtendedMeasurement,
+        bf990SegmentalMeasurement,
+        bf990StatusMeasurement
     )
 
     // BF105 private characteristic on the Beurer FFFF service: 0008 carries one half-body frame
@@ -100,6 +120,7 @@ class StandardBeurerSanitasHandler : StandardWeightProfileHandler() {
         when (model) {
             SUPPORT_BF105 -> setOf(bf105HalfBodyMeasurement)
             SUPPORT_BF1000 -> setOf(bf1000SegmentalFatMeasurement, bf1000SegmentalMuscleMeasurement)
+            SUPPORT_BF990 -> setOf(bf990ExtendedMeasurement, bf990SegmentalMeasurement)
             else -> emptySet()
         }
     }
@@ -122,6 +143,14 @@ class StandardBeurerSanitasHandler : StandardWeightProfileHandler() {
             chrInitials = uuid16(0x0002),
             chrTargetWeight = null
         )
+        SUPPORT_BF990 -> Profile(
+            service = uuid16(0xFFFF),
+            chrUserList = uuid16(0xFFF1),
+            chrActivity = uuid16(0xFFF2),
+            chrTakeMeasurement = uuid16(0xFFF4),
+            chrInitials = null,
+            chrTargetWeight = null
+        )
         SUPPORT_BF500 -> Profile(
             service = uuid16(0xFFFF),
             chrUserList = uuid16(0xFFF1),
@@ -140,7 +169,7 @@ class StandardBeurerSanitasHandler : StandardWeightProfileHandler() {
         )
     }
 
-    override val models = listOf(SUPPORT_BF105, SUPPORT_BF1000, SUPPORT_BF950, SUPPORT_BF500, SUPPORT_BF600)
+    override val models = listOf(SUPPORT_BF105, SUPPORT_BF1000, SUPPORT_BF990, SUPPORT_BF950, SUPPORT_BF500, SUPPORT_BF600)
 
     override fun supportFor(device: ScannedDeviceInfo): DeviceSupport? {
         val name = device.name.lowercase()
@@ -148,6 +177,7 @@ class StandardBeurerSanitasHandler : StandardWeightProfileHandler() {
         return when {
             "bf105" in name || "bf720" in name -> SUPPORT_BF105
             "bf1000" in name                   -> SUPPORT_BF1000
+            "bf990" in name                    -> SUPPORT_BF990
             "bf950" in name || "sbf77" in name || "sbf76" in name -> SUPPORT_BF950
             "bf500" in name                    -> SUPPORT_BF500
             "bf600" in name || "bf850" in name -> SUPPORT_BF600
@@ -161,11 +191,16 @@ class StandardBeurerSanitasHandler : StandardWeightProfileHandler() {
         // leftovers from the previous one: the buffers and the held packet belong to one record.
         pendingSegmentals.clear()
         pendingVisceralFat = 0f
+        pendingHeartRateBpm = 0
+        pendingBoneMassKg = 0f
+        pendingLbmKg = 0f
+        pendingProteinMassKg = 0f
         heldComposition = null
         awaitingSpecialData = emptySet()
 
-        // BF1000 can start sending stored readings as soon as the base handler sends consent.
+        // BF1000/BF990 can start sending stored readings as soon as the base handler sends consent.
         if (isBf1000) enableBf1000CustomMeasurements()
+        if (isBf990) enableBf990CustomMeasurements()
 
         super.onConnected(user) // standard UDS/WSS/BCS
         logD("Scale connected: userId=${user.id}, name=${user.userName}")
@@ -235,6 +270,9 @@ class StandardBeurerSanitasHandler : StandardWeightProfileHandler() {
             }
             isBf1000 && isBf1000CustomMeasurementCharacteristic(characteristic) -> {
                 handleBf1000CustomMeasurementData(characteristic, data)
+            }
+            isBf990 && characteristic in bf990CustomMeasurementChars -> {
+                handleBf990CustomMeasurementData(characteristic, data)
             }
             model == SUPPORT_BF105 && characteristic == bf105HalfBodyMeasurement -> {
                 handleBf105HalfBodyData(data)
@@ -334,6 +372,51 @@ class StandardBeurerSanitasHandler : StandardWeightProfileHandler() {
     private fun isBf1000CustomMeasurementCharacteristic(characteristic: UUID): Boolean =
         characteristic in bf1000CustomMeasurementChars
 
+    private fun enableBf990CustomMeasurements() {
+        val p = profile
+
+        logD("Enabling BF990 custom measurement characteristics")
+        bf990CustomMeasurementChars.forEach { chr ->
+            setNotifyOn(p.service, chr)
+        }
+    }
+
+    private fun handleBf990CustomMeasurementData(characteristic: UUID, data: ByteArray) {
+        logD("BF990 custom chr=${characteristic.shortId()} len=${data.size} ${data.toHexPreview(64)}")
+
+        when (characteristic) {
+            bf990ExtendedMeasurement -> {
+                val decoded = BeurerBf990Lib.parseExtendedMeasurement(data)
+                if (decoded == null) {
+                    logW("BF990 extended measurement packet could not be decoded")
+                    return
+                }
+                decoded.heartRateBpm?.let { pendingHeartRateBpm = it }
+                decoded.visceralFat?.let { pendingVisceralFat = it }
+                decoded.boneMassKg?.let { pendingBoneMassKg = it }
+                decoded.leanBodyMassKg?.let { pendingLbmKg = it }
+                decoded.proteinMassKg?.let { pendingProteinMassKg = it }
+            }
+            bf990SegmentalMeasurement -> {
+                val decoded = BeurerBf990Lib.parseSegmentalMeasurement(data)
+                if (decoded == null) {
+                    logW("BF990 segmental packet could not be decoded")
+                    return
+                }
+                bufferSegmental(SEGMENTAL_FAT_LEFT_LEG, decoded.fatLeftLeg)
+                bufferSegmental(SEGMENTAL_FAT_RIGHT_LEG, decoded.fatRightLeg)
+                bufferSegmental(SEGMENTAL_FAT_LEFT_ARM, decoded.fatLeftArm)
+                bufferSegmental(SEGMENTAL_FAT_RIGHT_ARM, decoded.fatRightArm)
+                bufferSegmental(SEGMENTAL_FAT_TORSO, decoded.fatTorso)
+                bufferSegmental(SEGMENTAL_MUSCLE_LEFT_LEG, decoded.muscleLeftLeg)
+                bufferSegmental(SEGMENTAL_MUSCLE_RIGHT_LEG, decoded.muscleRightLeg)
+                bufferSegmental(SEGMENTAL_MUSCLE_LEFT_ARM, decoded.muscleLeftArm)
+                bufferSegmental(SEGMENTAL_MUSCLE_RIGHT_ARM, decoded.muscleRightArm)
+                bufferSegmental(SEGMENTAL_MUSCLE_TORSO, decoded.muscleTorso)
+            }
+        }
+    }
+
     private fun bufferSegmental(key: MeasurementType.Key<Percent>, percent: Float) {
         if (percent > 0f && percent.isFinite()) pendingSegmentals[key] = Percent(percent)
     }
@@ -405,8 +488,23 @@ class StandardBeurerSanitasHandler : StandardWeightProfileHandler() {
 
         if (specialDataCharacteristics.isEmpty()) return transformed
 
-        if (isBf1000 && MeasurementType.VISCERAL_FAT !in transformed && pendingVisceralFat > 0f) {
+        if ((isBf1000 || isBf990) && MeasurementType.VISCERAL_FAT !in transformed && pendingVisceralFat > 0f) {
             transformed[MeasurementType.VISCERAL_FAT] = pendingVisceralFat
+        }
+        if (isBf990) {
+            if (MeasurementType.HEART_RATE !in transformed && pendingHeartRateBpm > 0) {
+                transformed[MeasurementType.HEART_RATE] = Bpm(pendingHeartRateBpm)
+            }
+            if (MeasurementType.BONE !in transformed && pendingBoneMassKg > 0f) {
+                transformed[MeasurementType.BONE] = Kg(pendingBoneMassKg)
+            }
+            if (MeasurementType.LBM !in transformed && pendingLbmKg > 0f) {
+                transformed[MeasurementType.LBM] = Kg(pendingLbmKg)
+            }
+            val weightKg = transformed[MeasurementType.WEIGHT]?.value ?: 0f
+            if (MeasurementType.PROTEIN !in transformed && pendingProteinMassKg > 0f && weightKg > 0f) {
+                transformed[MeasurementType.PROTEIN] = Percent((pendingProteinMassKg / weightKg) * 100f)
+            }
         }
         pendingSegmentals.forEach { (key, percent) -> transformed[key] = percent }
 
@@ -416,6 +514,10 @@ class StandardBeurerSanitasHandler : StandardWeightProfileHandler() {
 
         pendingSegmentals.clear()
         pendingVisceralFat = 0f
+        pendingHeartRateBpm = 0
+        pendingBoneMassKg = 0f
+        pendingLbmKg = 0f
+        pendingProteinMassKg = 0f
 
         return transformed
     }
@@ -476,6 +578,15 @@ class StandardBeurerSanitasHandler : StandardWeightProfileHandler() {
         )
         val SUPPORT_BF1000 = beurer(
             "beurer.bf1000", "Beurer BF1000",
+            measurementTypes = listOf(
+                SEGMENTAL_FAT_LEFT_ARM, SEGMENTAL_FAT_RIGHT_ARM, SEGMENTAL_FAT_TORSO,
+                SEGMENTAL_FAT_LEFT_LEG, SEGMENTAL_FAT_RIGHT_LEG,
+                SEGMENTAL_MUSCLE_LEFT_ARM, SEGMENTAL_MUSCLE_RIGHT_ARM, SEGMENTAL_MUSCLE_TORSO,
+                SEGMENTAL_MUSCLE_LEFT_LEG, SEGMENTAL_MUSCLE_RIGHT_LEG,
+            )
+        )
+        val SUPPORT_BF990 = beurer(
+            "beurer.bf990", "Beurer BF990",
             measurementTypes = listOf(
                 SEGMENTAL_FAT_LEFT_ARM, SEGMENTAL_FAT_RIGHT_ARM, SEGMENTAL_FAT_TORSO,
                 SEGMENTAL_FAT_LEFT_LEG, SEGMENTAL_FAT_RIGHT_LEG,
